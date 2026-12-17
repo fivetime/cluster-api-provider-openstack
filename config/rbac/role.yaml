@@ -59,6 +59,12 @@ rules:
   - list
   - watch
 - apiGroups:
+  - cluster.x-k8s.io
+  resources:
+  - machines
+  verbs:
+  - patch
+- apiGroups:
   - infrastructure.cluster.x-k8s.io
   resources:
   - openstackclusteridentities

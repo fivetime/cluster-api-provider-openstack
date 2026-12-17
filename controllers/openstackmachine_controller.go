@@ -69,11 +69,16 @@ const (
 	waitForInstanceBecomeActiveToReconcile    = 60 * time.Second
 	waitForBuildingInstanceToReconcile        = 10 * time.Second
 	deleteServerRequeueDelay                  = 10 * time.Second
+
+	// loadBalancerMemberHook delays the deletion of a control plane Machine until
+	// the API server load balancer no longer sends requests to it.
+	loadBalancerMemberHook = clusterv1.PreTerminateDeleteHookAnnotationPrefix + "/openstack-loadbalancer-member"
 )
 
 // +kubebuilder:rbac:groups=infrastructure.cluster.x-k8s.io,resources=openstackmachines,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=infrastructure.cluster.x-k8s.io,resources=openstackmachines/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=cluster.x-k8s.io,resources=machines;machines/status,verbs=get;list;watch
+// +kubebuilder:rbac:groups=cluster.x-k8s.io,resources=machines,verbs=patch
 // +kubebuilder:rbac:groups=ipam.cluster.x-k8s.io,resources=ipaddressclaims;ipaddressclaims/status,verbs=get;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=ipam.cluster.x-k8s.io,resources=ipaddresses;ipaddresses/status,verbs=get;list;watch
 // +kubebuilder:rbac:groups="",resources=secrets;,verbs=get;list;watch
@@ -134,6 +139,22 @@ func (r *OpenStackMachineReconciler) Reconcile(ctx context.Context, req ctrl.Req
 
 	log = log.WithValues("openStackCluster", infraCluster.Name)
 
+	// Add the hook as early as possible: the control plane provider may remove the
+	// etcd member as soon as it finds no hook other than its own.
+	removeMemberFirst := needsLoadBalancerMemberRemoval(cluster, infraCluster, machine, openStackMachine)
+	memberRemoved := v1beta1conditions.GetReason(openStackMachine, infrav1.APIServerIngressReadyCondition) == infrav1.LoadBalancerMemberRemovedReason
+	if removeMemberFirst {
+		if err := r.setLoadBalancerMemberHook(ctx, machine, !memberRemoved); err != nil {
+			return ctrl.Result{}, err
+		}
+		if memberRemoved {
+			return ctrl.Result{}, nil
+		}
+	} else if err := r.setLoadBalancerMemberHook(ctx, machine, false); err != nil {
+		// Such as when the cluster is deleted, too, while the hook is set.
+		return ctrl.Result{}, err
+	}
+
 	// Initialize the patch helper
 	patchHelper, err := patch.NewHelper(openStackMachine, r.Client)
 	if err != nil {
@@ -161,8 +182,55 @@ func (r *OpenStackMachineReconciler) Reconcile(ctx context.Context, req ctrl.Req
 		return r.reconcileDelete(ctx, scope, clusterResourceName, infraCluster, machine, openStackMachine)
 	}
 
+	if removeMemberFirst {
+		log.Info("Removing API server load balancer member of deleted Machine")
+		if err := removeAPIServerEndpoint(scope, infraCluster, openStackMachine, nil, clusterResourceName); err != nil {
+			return ctrl.Result{}, err
+		}
+		// The hook is removed in the next reconcile, after this has been persisted.
+		v1beta1conditions.MarkFalse(openStackMachine, infrav1.APIServerIngressReadyCondition, infrav1.LoadBalancerMemberRemovedReason, clusterv1beta1.ConditionSeverityInfo, "Machine is being deleted")
+		return ctrl.Result{}, nil
+	}
+
 	// Handle non-deleted clusters
 	return r.reconcileNormal(ctx, scope, clusterResourceName, infraCluster, machine, openStackMachine)
+}
+
+// needsLoadBalancerMemberRemoval returns whether a Machine has to leave the API
+// server load balancer before its deletion can go on.
+//
+// The control plane provider removes the etcd member of a control plane Machine
+// before the OpenStackMachine is deleted. From then on, the API server on it does
+// not answer requests, but it still accepts connections, so the health monitor of
+// the load balancer does not notice.
+func needsLoadBalancerMemberRemoval(cluster *clusterv1.Cluster, openStackCluster *infrav1.OpenStackCluster, machine *clusterv1.Machine, openStackMachine *infrav1.OpenStackMachine) bool {
+	return !machine.DeletionTimestamp.IsZero() &&
+		openStackMachine.DeletionTimestamp.IsZero() &&
+		// Nobody needs the API server when the whole cluster goes away.
+		cluster.DeletionTimestamp.IsZero() &&
+		util.IsControlPlaneMachine(machine) &&
+		openStackCluster.Spec.APIServerLoadBalancer.IsEnabled()
+}
+
+// setLoadBalancerMemberHook adds or removes the pre-terminate hook of a Machine.
+func (r *OpenStackMachineReconciler) setLoadBalancerMemberHook(ctx context.Context, machine *clusterv1.Machine, want bool) error {
+	if _, exists := machine.Annotations[loadBalancerMemberHook]; exists == want {
+		return nil
+	}
+
+	original := machine.DeepCopy()
+	if want {
+		if machine.Annotations == nil {
+			machine.Annotations = map[string]string{}
+		}
+		machine.Annotations[loadBalancerMemberHook] = ""
+	} else {
+		delete(machine.Annotations, loadBalancerMemberHook)
+	}
+	if err := r.Client.Patch(ctx, machine, client.MergeFrom(original)); err != nil {
+		return fmt.Errorf("patch load balancer hook of machine: %w", err)
+	}
+	return nil
 }
 
 func patchMachine(ctx context.Context, patchHelper *patch.Helper, openStackMachine *infrav1.OpenStackMachine, machine *clusterv1.Machine, options ...patch.Option) error {

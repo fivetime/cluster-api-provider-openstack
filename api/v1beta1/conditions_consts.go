@@ -55,6 +55,8 @@ const (
 
 	// LoadBalancerMemberErrorReason used when the instance could not be added as a loadbalancer member.
 	LoadBalancerMemberErrorReason = "LoadBalancerMemberError"
+	// LoadBalancerMemberRemovedReason used when the instance was removed from the loadbalancer because its Machine is being deleted.
+	LoadBalancerMemberRemovedReason = "LoadBalancerMemberRemoved"
 	// FloatingIPErrorReason used when the floating ip could not be created or attached.
 	FloatingIPErrorReason = "FloatingIPError"
 )
