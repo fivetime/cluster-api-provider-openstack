@@ -1,0 +1,47 @@
+name: Fork image
+
+on:
+  push:
+    tags:
+      - "v*-fivetime.*"
+
+permissions: {}
+
+jobs:
+  image:
+    runs-on: self-hosted
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Unit tests
+        run: go test ./controllers -run 'TestRemoveLoadBalancer|TestReconcileMachineState|TestOpenStackMachineSpec|TestGetPortIDs'
+      - id: version
+        run: |
+          source hack/version.sh
+          echo "ldflags=$(version::ldflags) -s -w" >> "$GITHUB_OUTPUT"
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/build-push-action@v7
+        with:
+          context: .
+          platforms: linux/amd64
+          push: true
+          build-args: |
+            ARCH=amd64
+            ldflags=${{ steps.version.outputs.ldflags }}
+          tags: ghcr.io/fivetime/capi-openstack-controller:${{ github.ref_name }}
+          labels: org.opencontainers.image.source=https://github.com/fivetime/cluster-api-provider-openstack
